@@ -83,6 +83,8 @@ code { font-family: var(--font-mono); }
 .screen canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .screen-msg { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: var(--cb-secondary_text-text); pointer-events: none; padding: var(--spacing-xl); }
 #sourceCanvas { cursor: grab; }
+#volumeCanvas { touch-action: none; }
+.vol-tools { display: flex; gap: var(--spacing-3xs); }
 .scrubbar { width: 100%; height: var(--height-md); display: block; border-radius: var(--radius-sm); cursor: ew-resize; touch-action: none; }
 .transport { display: flex; align-items: center; gap: var(--spacing-3xs); flex-wrap: wrap; }
 .inout { display: flex; gap: var(--spacing-xl); color: var(--cb-secondary_text-text); min-height: var(--spacing-xl); }

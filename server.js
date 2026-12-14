@@ -470,6 +470,9 @@ const PRESETS = {
 const jobs = new Map();
 // Clip placement maths shared with the editor (an ES module, so it is imported).
 let geometryP = null;
+const loadEnvelope = () => (envelopeP = envelopeP || import(require('url').pathToFileURL(path.join(ROOT, 'app', 'editor', 'envelope.mjs')).href));
+let envelopeP = null;
+const ENV_RATE = 1000; // samples per second of an exported volume curve
 const loadGeometry = () => (geometryP = geometryP || import(require('url').pathToFileURL(path.join(ROOT, 'app', 'editor', 'geometry.mjs')).href));
 const presence = new Map(); // project dir -> Map(session -> { label, seen, since })
 const PRESENCE_TTL_MS = 25 * 1000;
@@ -480,7 +483,7 @@ async function buildExport(dir, project, opts) {
   const media = Object.fromEntries((await listMedia(dir)).map((m) => [m.id, m]));
   const tracks = project.tracks || [];
   const trackById = Object.fromEntries(tracks.map((t) => [t.id, t]));
-  const geo = await loadGeometry();
+  const geo = await loadGeometry(); const env = await loadEnvelope();
   const isText = (c) => c.kind === 'text';
   const clips = (project.clips || []).filter((c) => (isText(c) || (media[c.mediaId] && media[c.mediaId].status === 'ready')) && c.out > c.in);
   const total = clips.reduce((m, c) => Math.max(m, c.start + (c.out - c.in)), 0);
@@ -562,26 +565,42 @@ async function buildExport(dir, project, opts) {
   const sil = idx++; args.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
   graph.push(`[${sil}:a]atrim=0:${t(total)}[asil]`);
   const mixIn = ['[asil]'];
-  aClips.forEach((c, k) => {
-    const i = addInput(c); const ms = Math.round(c.start * 1000);
+  const envFiles = [];
+  for (const [k, c] of aClips.entries()) {
+    const i = addInput(c); const ms = Math.round(c.start * 1000); const D = c.out - c.in;
+    let gain = `volume=${(c.volume ?? 1).toFixed(3)}`;
+    if (env.hasEnv(c)) {
+      // The clip's volume curve, sampled 1000 times a second into a gain track
+      // that multiplies the sound (same maths as playback: envelope.mjs).
+      const n = Math.ceil(D * ENV_RATE) + 2;
+      const file = path.join(dir, 'cache', `env-${newId()}.f32`); envFiles.push(file);
+      const g = env.sampleGains(c, c.in, c.in + (n - 1) / ENV_RATE, n);
+      await fsp.writeFile(file, Buffer.from(g.buffer, g.byteOffset, g.byteLength));
+      const e = idx++; args.push('-f', 'f32le', '-ar', String(ENV_RATE), '-ac', '1', '-i', file);
+      graph.push(`[${e}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=mono,pan=stereo|c0=c0|c1=c0[e${k}]`);
+      graph.push(`[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[s${k}]`);
+      gain = null;
+      graph.push(`[s${k}][e${k}]amultiply[g${k}]`);
+    }
     // 10 ms fade in and out so a clip's edges never click (matches playback)
-    const fd = Math.min(0.01, (c.out - c.in) / 4);
-    graph.push(`[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${(c.volume ?? 1).toFixed(3)},afade=t=in:st=0:d=${fd.toFixed(4)},afade=t=out:st=${(c.out - c.in - fd).toFixed(4)}:d=${fd.toFixed(4)},adelay=${ms}:all=1[a${k}]`);
+    const fd = Math.min(0.01, D / 4);
+    const head = gain ? `[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,${gain}` : `[g${k}]anull`;
+    graph.push(`${head},afade=t=in:st=0:d=${fd.toFixed(4)},afade=t=out:st=${(D - fd).toFixed(4)}:d=${fd.toFixed(4)},adelay=${ms}:all=1[a${k}]`);
     mixIn.push(`[a${k}]`);
-  });
+  }
   graph.push(`${mixIn.join('')}amix=inputs=${mixIn.length}:normalize=0:duration=first:dropout_transition=0[aout]`);
 
   args.push('-filter_complex', graph.join(';'));
   if (vOut) args.push('-map', `[${vOut}]`, ...(typeof preset.v === 'function' ? preset.v(W, H, fps) : preset.v), '-r', String(fps));
   args.push('-map', '[aout]', ...preset.a, '-t', t(total));
   if (preset.ext === '.mp4' || preset.ext === '.m4a') args.push('-movflags', '+faststart');
-  return { args, total, preset, W, H, fps };
+  return { args, total, preset, W, H, fps, envFiles };
 }
 
 async function startExport(dir, slug, opts) {
   const project = await readJson(path.join(dir, 'project.json'), null);
   if (!project) throw new Error('Project not found');
-  const { args, total, preset, W, H, fps } = await buildExport(dir, project, opts);
+  const { args, total, preset, W, H, fps, envFiles } = await buildExport(dir, project, opts);
   const exportsDir = path.join(dir, 'exports'); await fsp.mkdir(exportsDir, { recursive: true });
   const base = safeName(opts.name || `${project.name} ${stamp().slice(0, 19)}`);
   const finalPath = await uniquePath(exportsDir, base, preset.ext);
@@ -594,6 +613,7 @@ async function startExport(dir, slug, opts) {
   child.stdout.on('data', progressParser(total, (p) => (job.progress = p)));
   child.stderr.on('data', (d) => { err += d; if (err.length > 40000) err = err.slice(-20000); });
   child.on('close', async (code) => {
+    for (const f of envFiles) fsp.rm(f, { force: true }).catch(() => {}); // the export's temporary gain tracks
     delete job.child;
     if (code === 0) {
       await fsp.rename(partial, finalPath);

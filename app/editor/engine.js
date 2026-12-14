@@ -4,6 +4,7 @@
 // exact seeks on a short-GOP proxy, with audio "grains" while you drag.
 
 import { getInputStream } from './inputs';
+import { DB_MIN, DB_MAX, envDb, clipGainAt, sampleGains, hasEnv, smoothHandles, segment } from './envelope.mjs';
 import { clipFrame, clipZoom, clipText, clipGeometry, drawText, textBounds, hasZoom, ROUNDED, TEXT_DEFAULT } from './geometry.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -79,6 +80,7 @@ const S = {
   selection: new Set(),
   playhead: 0, zoom: 60, scroll: 0, vscroll: 0,
   snap: true, linked: true, focus: 'program',
+  srcView: 'picture', envSel: null, envDrag: null, // Source viewer: picture or volume curve
   pushMode: 'off', // 'off' (overwrite) | 'track' | 'all': see setPushMode
   source: { mediaId: null, clipId: null, t: 0 },
   play: null, drag: null, mediaDrag: null, dropTarget: null, snapLine: null,
@@ -365,6 +367,9 @@ function renderSource() {
   ctx.setTransform(d, 0, 0, d, 0, 0); ctx.clearRect(0, 0, w, h);
   const src = S.source; const a = src.mediaId && S.assets[src.mediaId];
   $('sourceMsg').hidden = !!a;
+  const vc = sourceSoundClip(); const volumeView = S.srcView === 'volume' && !!vc && !!a;
+  $('volumeCanvas').hidden = !volumeView;
+  if (volumeView) { renderVolume(vc, a); $('sourceTc').textContent = fmtTC(src.t, a.meta.fps || seqFps()); renderSourceScrub(); return; }
   if (a) {
     const m = a.meta; const playing = S.play && S.play.target === 'source' && S.play.rate > 0;
     if (m.hasVideo) drawAssetFrame(ctx, a, src.t, 0, 0, w, h, 'source', playing);
@@ -567,6 +572,7 @@ function drawClip(ctx, c, r, cw, off) {
     } else if (!isVideo) {
       a.loadPeaks();
       drawWave(ctx, a.peaks, c.in + (vx0 - x0) / S.zoom, c.in + (vx1 - x0) / S.zoom, vx0, y + LABEL_H, vx1 - vx0, h - LABEL_H, C.wave);
+      if (hasEnv(c)) drawClipEnvelope(ctx, c, x0, vx0, vx1, y + LABEL_H + 2, h - LABEL_H - 4);
     }
   }
   // The held last frame past the media's end: shaded.
@@ -1197,14 +1203,22 @@ function onAudioLoaded(asset) {
   } else if (S.source.mediaId === asset.meta.id) restartPlayback();
 }
 
-function schedBuffer(p, buf, startAt, offset, dur, gain) {
+function schedBuffer(p, buf, startAt, offset, dur, gain, clip = null) {
   if (!buf || dur <= 0 || offset >= buf.duration) return;
   const src = actx.createBufferSource(); src.buffer = buf; src.playbackRate.value = p.rate;
   // 10 ms fade in and out so a clip's edges never click
   const g = actx.createGain(); const real = dur / p.rate; const f = Math.min(0.01, real / 4);
   g.gain.setValueAtTime(0, startAt); g.gain.linearRampToValueAtTime(gain, startAt + f);
   g.gain.setValueAtTime(gain, startAt + real - f); g.gain.linearRampToValueAtTime(0, startAt + real);
-  src.connect(g).connect(master);
+  let out = src.connect(g);
+  // The clip's volume curve, as a gain curve sampled 100 times a second.
+  if (clip && hasEnv(clip)) {
+    const e = actx.createGain(); const n = Math.min(100000, Math.max(2, Math.ceil(real * 100)));
+    const curve = sampleGains({ env: clip.env }, offset, offset + dur, n);
+    e.gain.setValueAtTime(curve[0], startAt); e.gain.setValueCurveAtTime(curve, startAt, real);
+    out = out.connect(e);
+  }
+  out.connect(master);
   src.start(startAt, Math.max(0, offset), dur); p.nodes.push(src);
 }
 
@@ -1217,7 +1231,7 @@ function scheduleProgramAudio(p, at, t, onlyAsset = null) {
     const a = S.assets[c.mediaId]; if (!a || (onlyAsset && a !== onlyAsset)) continue;
     if (!a.audioBuf) { a.loadAudio(); continue; }
     const delay = Math.max(0, c.start - t) / p.rate; const into = Math.max(0, t - c.start);
-    schedBuffer(p, a.audioBuf, at + delay, c.in + into, len(c) - into, c.volume ?? 1);
+    schedBuffer(p, a.audioBuf, at + delay, c.in + into, len(c) - into, c.volume ?? 1, c);
   }
 }
 
@@ -1266,7 +1280,7 @@ function play(target, rate = 1) {
     if (target === 'program') scheduleProgramAudio(p, p.c0, t0);
     else {
       const a = S.assets[S.source.mediaId]; const gain = sourceAudioGain();
-      if (gain > 0 && a.audioBuf) schedBuffer(p, a.audioBuf, p.c0, t0, a.meta.duration - t0, gain);
+      if (gain > 0 && a.audioBuf) schedBuffer(p, a.audioBuf, p.c0, t0, a.meta.duration - t0, gain, sourceSoundClip());
       else if (gain > 0) a.loadAudio();
     }
   }
@@ -1340,10 +1354,13 @@ function syncSourceVideo(p, t) {
 function sourceAudioGain() {
   const c = S.source.clipId && clipById(S.source.clipId);
   if (!c) return 1;
-  const ac = [c, ...partners(c)].find((x) => trackById(x.trackId) && trackById(x.trackId).kind === 'audio');
+  const ac = soundClip(c);
   if (!ac || trackById(ac.trackId).muted) return 0;
   return ac.volume ?? 1;
 }
+// The clip that carries a clip's sound: itself if it's on an audio track, else its linked audio.
+function soundClip(c) { return c ? [c, ...partners(c)].find((x) => trackById(x.trackId)?.kind === 'audio') || null : null; }
+function sourceSoundClip() { return soundClip(S.source.clipId && clipById(S.source.clipId)); }
 
 // Audio scrubbing: short enveloped grains at the scrub position.
 let lastGrain = 0;
@@ -1363,12 +1380,12 @@ function scrubAudio(target) {
     for (const c of P().clips) {
       const tr = trackById(c.trackId); if (!tr || tr.kind !== 'audio' || tr.muted || c.start > t || end(c) <= t) continue;
       const a = S.assets[c.mediaId]; if (!a) continue; if (!a.audioBuf) { a.loadAudio(); continue; }
-      grain(a.audioBuf, c.in + t - c.start, c.volume ?? 1);
+      grain(a.audioBuf, c.in + t - c.start, clipGainAt(c, c.in + t - c.start));
     }
   } else {
     const a = S.assets[S.source.mediaId]; const gain = sourceAudioGain(); if (!a || gain <= 0) return;
     if (!a.audioBuf) { a.loadAudio(); return; }
-    grain(a.audioBuf, S.source.t, gain);
+    const sc = sourceSoundClip(); grain(a.audioBuf, S.source.t, sc ? clipGainAt(sc, S.source.t) : gain);
   }
 }
 
@@ -1557,6 +1574,8 @@ function loadSource(mediaId, clipId = null) {
   $('srcInsert').hidden = !!c;
   a.preload(S.source.t, 1, 3); a.loadPeaks();
   if (sourceAudioGain() > 0) a.loadAudio(); // a timeline clip without sound needn't decode the whole file's audio
+  S.envSel = null;
+  if (c && !(S.media[mediaId] || {}).hasVideo) S.srcView = 'volume'; // sound only: nothing to show but its volume
   updateClipVolumeUI(); markBinActive(); requestRender();
 }
 function sourceMarksFor(id) { const prev = S.source; S.source = { mediaId: id, clipId: null }; const m = sourceMarks(); S.source = prev; return m; }
@@ -1596,7 +1615,239 @@ function updateClipVolumeUI() {
   const c = S.source.clipId && clipById(S.source.clipId);
   const ac = c && [c, ...partners(c)].find((x) => trackById(x.trackId) && trackById(x.trackId).kind === 'audio');
   $('clipVolWrap').hidden = !ac;
+  // Picture / Volume views of a timeline clip; Volume needs its sound.
+  if (!ac && S.srcView === 'volume') S.srcView = 'picture';
+  $('srcViews').hidden = !ac;
+  for (const [id, v] of [['srcViewPicture', 'picture'], ['srcViewVolume', 'volume']]) {
+    const b = $(id); b.classList.toggle('btn-outline', S.srcView === v); b.classList.toggle('btn-subtle', S.srcView !== v);
+  }
+  $('volTools').hidden = !ac || S.srcView !== 'volume';
   if (ac) { const v = ac.volume ?? 1; $('clipVol').value = v; $('clipVolVal').textContent = v ? `${(20 * Math.log10(v)).toFixed(1)} dB` : '−∞ dB'; }
+}
+
+// ------------------------------------------------------------------ volume curves
+// The Source viewer's Volume view: the selected clip's whole length (start to
+// end) with its waveform and volume curve. The curve lives on the clip that
+// carries the sound (clip.env, see envelope.mjs) in media time.
+const VOL = { L: 52, R: 14, T: 14, B: 26, HIT: 9 };
+function volGeom(c, w, h) {
+  const W = Math.max(1, w - VOL.L - VOL.R), H = Math.max(1, h - VOL.T - VOL.B), D = Math.max(EPS, c.out - c.in);
+  return {
+    W, H,
+    x: (t) => VOL.L + ((t - c.in) / D) * W, t: (x) => c.in + ((x - VOL.L) / W) * D,
+    y: (db) => VOL.T + (1 - (db - DB_MIN) / (DB_MAX - DB_MIN)) * H, db: (y) => DB_MAX - ((y - VOL.T) / H) * (DB_MAX - DB_MIN),
+  };
+}
+const fmtDb = (db) => (db <= DB_MIN + 1e-6 ? '−∞ dB' : `${db > 0 ? '+' : db < 0 ? '−' : ''}${Math.abs(db).toFixed(1)} dB`);
+
+function renderVolume(c, a) {
+  const cv = $('volumeCanvas'); const { w, h, d } = fitCanvas(cv); const ctx = cv.getContext('2d');
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+  ctx.fillStyle = C.lane; ctx.fillRect(0, 0, w, h);
+  const g = volGeom(c, w, h); const env = c.env || [];
+  // dB grid
+  ctx.font = `${C.codeSize}px ${C.mono}`; ctx.textBaseline = 'middle'; ctx.textAlign = 'right';
+  for (const db of [12, 6, 0, -6, -12, -24, -40, DB_MIN]) {
+    const y = Math.round(g.y(db)) + 0.5;
+    ctx.fillStyle = C.muted; ctx.globalAlpha = db === 0 ? 0.6 : 0.2; ctx.fillRect(VOL.L, y, g.W, 1);
+    ctx.globalAlpha = 0.9; ctx.fillText(db === DB_MIN ? '−∞' : (db > 0 ? '+' : '') + db, VOL.L - 8, y);
+  }
+  ctx.globalAlpha = 1; ctx.textAlign = 'left';
+  // Waveform: faint as recorded, solid at the level you'll hear.
+  a.loadPeaks(); const pk = a.peaks;
+  if (pk) {
+    const mid = VOL.T + g.H / 2, half = g.H / 2;
+    for (let x = 0; x < g.W; x++) {
+      const ta = g.t(VOL.L + x), tb = g.t(VOL.L + x + 1);
+      const i0 = Math.floor(ta * pk.rate), i1 = Math.max(i0 + 1, Math.floor(tb * pk.rate));
+      let m = 0; for (let i = i0; i < i1 && i < pk.peaks.length; i++) if (pk.peaks[i] > m) m = pk.peaks[i];
+      const raw = (m / 255) * half, heard = Math.min(half, raw * clipGainAt(c, ta));
+      ctx.fillStyle = C.audio; ctx.globalAlpha = 0.25; ctx.fillRect(VOL.L + x, mid - raw, 1, raw * 2);
+      ctx.globalAlpha = 0.85; ctx.fillRect(VOL.L + x, mid - heard, 1, heard * 2);
+    }
+    ctx.globalAlpha = 1;
+  }
+  // The curve
+  ctx.strokeStyle = C.mark; ctx.lineWidth = C.line; ctx.beginPath();
+  for (let x = 0; x <= g.W; x += 2) { const px = VOL.L + x, py = g.y(envDb(env, g.t(px))); x ? ctx.lineTo(px, py) : ctx.moveTo(px, py); }
+  ctx.stroke();
+  // Handles of the selected point
+  const sel = S.envSel != null ? env[S.envSel] : null;
+  if (sel) {
+    ctx.lineWidth = C.lineThin;
+    for (const hd of envHandles(env, S.envSel)) {
+      const hx = g.x(hd.t), hy = g.y(hd.db), px = g.x(sel.t), py = g.y(sel.db);
+      ctx.strokeStyle = C.select; ctx.globalAlpha = hd.set ? 0.9 : 0.4;
+      ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(hx, hy); ctx.stroke();
+      ctx.beginPath(); ctx.arc(hx, hy, 4.5, 0, Math.PI * 2); ctx.fillStyle = hd.set ? C.select : C.lane; ctx.fill(); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+  // Points
+  env.forEach((p, k) => {
+    const px = g.x(p.t), py = g.y(p.db);
+    ctx.beginPath(); ctx.arc(px, py, k === S.envSel ? 6.5 : 5.5, 0, Math.PI * 2);
+    ctx.fillStyle = k === S.envSel ? C.select : C.mark; ctx.fill();
+    ctx.lineWidth = C.lineThin; ctx.strokeStyle = C.lane; ctx.stroke();
+  });
+  if (sel) {
+    const label = fmtDb(sel.db); const px = g.x(sel.t), py = g.y(sel.db);
+    ctx.font = `${C.uiSize}px ${C.sans}`; const tw = ctx.measureText(label).width + 10;
+    const lx = clamp(px - tw / 2, VOL.L, VOL.L + g.W - tw), ly = py - 26 < VOL.T ? py + 12 : py - 26;
+    ctx.fillStyle = C.ruler; ctx.fillRect(lx, ly, tw, 18); ctx.fillStyle = C.text; ctx.fillText(label, lx + 5, ly + 9);
+  }
+  // Playhead
+  if (S.source.t >= c.in - EPS && S.source.t <= c.out + EPS) {
+    const xp = Math.round(g.x(S.source.t)); ctx.fillStyle = C.playhead; ctx.fillRect(xp - C.line / 2, VOL.T, C.line, g.H);
+  }
+  // Start, middle and end of the clip
+  ctx.font = `${C.codeSize}px ${C.mono}`; ctx.fillStyle = C.muted; ctx.textBaseline = 'bottom';
+  const fps = a.meta.fps || seqFps(); const D = c.out - c.in;
+  for (const [f, align] of [[0, 'left'], [0.5, 'center'], [1, 'right']]) {
+    ctx.textAlign = align; ctx.fillText(fmtTC(D * f, fps), VOL.L + g.W * f, h - 6);
+  }
+  ctx.textAlign = 'left';
+  if (!env.length) {
+    ctx.font = `${C.uiSize}px ${C.sans}`; ctx.fillStyle = C.text; ctx.textBaseline = 'bottom';
+    ctx.fillText('Click the line to add a point', VOL.L + 8, g.y(0) - 8);
+  }
+}
+
+// Where point k's handles are drawn (and grabbed): its own if set, else where a
+// straight segment's would be, so there's always something to pull on.
+function envHandles(env, k) {
+  const out = []; const p = env[k];
+  if (env[k - 1]) { const s = segment(env[k - 1], p); out.push({ side: 'i', t: s[4], db: s[5], set: !!p.i }); }
+  if (env[k + 1]) { const s = segment(p, env[k + 1]); out.push({ side: 'o', t: s[2], db: s[3], set: !!p.o }); }
+  return out;
+}
+
+function drawClipEnvelope(ctx, c, x0, vx0, vx1, top, hh) {
+  const yOf = (db) => top + (1 - (db - DB_MIN) / (DB_MAX - DB_MIN)) * hh;
+  ctx.strokeStyle = C.mark; ctx.lineWidth = C.lineThin; ctx.beginPath();
+  for (let x = vx0; x <= vx1; x += 2) { const y = yOf(envDb(c.env, c.in + (x - x0) / S.zoom)); x === vx0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); }
+  ctx.stroke();
+  ctx.fillStyle = C.mark;
+  for (const p of c.env) { const x = x0 + (p.t - c.in) * S.zoom; if (x >= vx0 - 3 && x <= vx1 + 3) { ctx.beginPath(); ctx.arc(x, yOf(p.db), 2.5, 0, Math.PI * 2); ctx.fill(); } }
+}
+
+function sortEnv(c) {
+  const keep = c.env[S.envSel];
+  c.env.sort((a, b) => a.t - b.t);
+  if (keep) S.envSel = c.env.indexOf(keep);
+  if (!c.env.length) { delete c.env; S.envSel = null; }
+}
+function afterEnvEdit() {
+  requestRender();
+  if (S.play && S.play.target === 'source') restartPlayback(); // edits restart program playback themselves
+}
+function deleteEnvPoint(k) {
+  const c = sourceSoundClip(); if (!c || !c.env || !c.env[k]) return;
+  mutate('Delete volume point', () => { c.env.splice(k, 1); S.envSel = null; if (!c.env.length) delete c.env; });
+  afterEnvEdit();
+}
+// Fade in or out over the first or last second (or quarter of a short clip).
+function envFade(which) {
+  const c = sourceSoundClip(); if (!c) return;
+  const d = Math.min(1, (c.out - c.in) / 4); const a = which === 'in' ? c.in : c.out - d, b = a + d;
+  mutate(which === 'in' ? 'Fade in' : 'Fade out', () => {
+    const level = envDb(c.env, which === 'in' ? b : a);
+    c.env = (c.env || []).filter((p) => p.t < a - EPS || p.t > b + EPS);
+    c.env.push(which === 'in' ? { t: a, db: DB_MIN } : { t: a, db: level }, which === 'in' ? { t: b, db: level } : { t: b, db: DB_MIN });
+    S.envSel = null; sortEnv(c);
+  });
+  afterEnvEdit();
+}
+
+function wireVolume() {
+  const cv = $('volumeCanvas');
+  const hit = (c, x, y) => {
+    const g = volGeom(c, cv.clientWidth, cv.clientHeight); const env = c.env || [];
+    if (S.envSel != null && env[S.envSel]) {
+      for (const hd of envHandles(env, S.envSel)) if (Math.hypot(g.x(hd.t) - x, g.y(hd.db) - y) <= VOL.HIT) return { type: 'handle', k: S.envSel, side: hd.side, g };
+    }
+    for (let k = env.length - 1; k >= 0; k--) if (Math.hypot(g.x(env[k].t) - x, g.y(env[k].db) - y) <= VOL.HIT) return { type: 'point', k, g };
+    const t = g.t(x);
+    if (x >= VOL.L && x <= VOL.L + g.W && Math.abs(g.y(envDb(env, t)) - y) <= VOL.HIT) return { type: 'line', t, g };
+    return { type: 'none', g };
+  };
+  cv.addEventListener('pointerdown', (e) => {
+    focusPanel('source');
+    const c = sourceSoundClip(); if (!c || e.button !== 0) return;
+    if (S.play && S.play.target === 'source') stop();
+    const { x, y } = localXY(e, cv); const h = hit(c, x, y); const g = h.g;
+    cv.setPointerCapture(e.pointerId);
+    if (h.type === 'point' && e.altKey) {
+      // ⌥-click: curve a corner, or straighten a curve.
+      mutate('Volume point shape', () => {
+        const p = c.env[h.k];
+        if (p.i || p.o) { delete p.i; delete p.o; } else Object.assign(p, smoothHandles(c.env, h.k));
+        S.envSel = h.k;
+      });
+      afterEnvEdit(); return;
+    }
+    if (h.type === 'none') { S.envSel = null; S.envDrag = { type: 'scrub', g }; scrubVolume(c, g, x); return; }
+    const before = editState();
+    if (h.type === 'line') {
+      c.env = c.env || []; const p = { t: h.t, db: envDb(c.env, h.t) };
+      c.env.push(p); S.envSel = c.env.length - 1; sortEnv(c);
+      S.envDrag = { type: 'point', before, g, x0: x, y0: y, t0: p.t, db0: p.db };
+    } else if (h.type === 'point') {
+      S.envSel = h.k; const p = c.env[h.k];
+      S.envDrag = { type: 'point', before, g, x0: x, y0: y, t0: p.t, db0: p.db };
+    } else S.envDrag = { type: 'handle', before, g, side: h.side };
+    requestRender('source');
+  });
+  cv.addEventListener('pointermove', (e) => {
+    const c = sourceSoundClip(); const d = S.envDrag; const { x, y } = localXY(e, cv);
+    if (!d) {
+      if (c) { const h = hit(c, x, y); cv.style.cursor = h.type === 'point' || h.type === 'handle' ? 'grab' : h.type === 'line' ? 'copy' : 'text'; }
+      return;
+    }
+    if (!c) return;
+    const g = d.g;
+    if (d.type === 'scrub') { scrubVolume(c, g, x); return; }
+    const k = S.envSel; const p = c.env && c.env[k]; if (!p) return;
+    if (d.type === 'point') {
+      const gap = 1 / (S.media[c.mediaId]?.fps || 30);
+      const lo = c.env[k - 1] ? c.env[k - 1].t + gap : -Infinity, hi = c.env[k + 1] ? c.env[k + 1].t - gap : Infinity;
+      p.t = e.shiftKey ? d.t0 : clamp(g.t(x), Math.max(lo, c.in), Math.min(hi, c.out)); // ⇧ keeps its time
+      let db = clamp(g.db(y), DB_MIN, DB_MAX);
+      if (Math.abs(g.y(db) - g.y(0)) < 4) db = 0; // snap to 0 dB
+      p.db = db;
+    } else {
+      const side = d.side, other = side === 'o' ? 'i' : 'o';
+      let dt = g.t(x) - p.t; const ddb = g.db(y) - p.db;
+      dt = side === 'o' ? Math.max(0, dt) : Math.min(0, dt);
+      p[side] = [dt, ddb];
+      // A smooth point keeps its handles in line unless ⌥ breaks them apart.
+      if (p[other] && !e.altKey && dt) { const ot = p[other][0]; p[other] = [ot, (ddb / dt) * ot]; }
+    }
+    requestRender('source'); requestRender('timeline');
+  });
+  const finish = () => {
+    const d = S.envDrag; S.envDrag = null; if (!d || d.type === 'scrub') return;
+    const c = sourceSoundClip(); if (c && c.env) sortEnv(c);
+    commit(d.type === 'handle' ? 'Volume curve' : 'Volume point', d.before);
+    afterEnvEdit();
+  };
+  cv.addEventListener('pointerup', finish); cv.addEventListener('pointercancel', finish);
+  cv.addEventListener('dblclick', (e) => {
+    const c = sourceSoundClip(); if (!c) return; const { x, y } = localXY(e, cv); const h = hit(c, x, y);
+    if (h.type === 'point') deleteEnvPoint(h.k);
+  });
+  const setView = (v) => { S.srcView = v; S.envSel = null; updateClipVolumeUI(); requestRender(); };
+  $('srcViewPicture').onclick = () => setView('picture');
+  $('srcViewVolume').onclick = () => setView('volume');
+  $('volFadeIn').onclick = () => envFade('in');
+  $('volFadeOut').onclick = () => envFade('out');
+  $('volReset').onclick = () => {
+    const c = sourceSoundClip(); if (!c || !hasEnv(c)) return;
+    mutate('Reset volume curve', () => { delete c.env; S.envSel = null; }); afterEnvEdit();
+  };
+}
+function scrubVolume(c, g, x) {
+  S.source.t = clamp(g.t(x), c.in, c.out); scrubAudio('source'); requestRender('source');
 }
 
 // ------------------------------------------------------------------ bin
@@ -2107,7 +2358,9 @@ function wireKeys() {
       case 'q': trimSelectedToPlayhead('in'); break;
       case 'w': trimSelectedToPlayhead('out'); break;
       case 's': splitAt(S.playhead); break;
-      case 'backspace': case 'delete': e.preventDefault(); deleteSelected(e.shiftKey); break;
+      case 'backspace': case 'delete': e.preventDefault();
+        if (S.focus === 'source' && S.srcView === 'volume' && S.envSel != null) deleteEnvPoint(S.envSel); else deleteSelected(e.shiftKey);
+        break;
       case 'n': toggleSnap(); break;
       case '=': case '+': zoomAroundPlayhead(S.zoom * 1.5); break;
       case '-': zoomAroundPlayhead(S.zoom / 1.5); break;
@@ -2320,7 +2573,7 @@ async function boot() {
   const pool = document.createElement('div'); pool.id = 'videoPool';
   pool.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;overflow:hidden;opacity:0.01;pointer-events:none;';
   document.body.append(pool);
-  readTheme(); wireChrome(); wireTimeline(); wireScrollbar(); wireTimelineResize(); wireSource(); wireKeys(); focusPanel('program');
+  readTheme(); wireChrome(); wireTimeline(); wireScrollbar(); wireTimelineResize(); wireVolume(); wireSource(); wireKeys(); focusPanel('program');
   S.info = await api('GET', '/api/info');
   const want = new URLSearchParams(location.search).get('p');
   const list = await api('GET', '/api/projects');
