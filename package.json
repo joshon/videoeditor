@@ -1,6 +1,6 @@
 {
   "name": "cutroom",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Simple local video editor — Next.js UI, projects saved to disk, ffmpeg-powered scrubbing and export",
   "scripts": {
